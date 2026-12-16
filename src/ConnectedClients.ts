@@ -1,11 +1,13 @@
 import { Socket } from "socket.io";
+import generateNickname from "./utils/generateNickname";
 import shortId from "./utils/shortId";
 
 export interface Client {
   id: number;
   socket: Socket;
   networkKey: string;
-  nickname?: string;
+  autoNickname: string;
+  nickname: string;
   deviceLabel?: string;
 }
 
@@ -16,7 +18,11 @@ function normalizeIp(raw: string): string {
 function isLocalOrPrivateIp(ip: string): boolean {
   if (!ip) return false;
   if (ip === "127.0.0.1" || ip === "::1" || ip === "localhost") return true;
-  if (ip.startsWith("10.") || ip.startsWith("192.168.") || ip.startsWith("169.254.")) {
+  if (
+    ip.startsWith("10.") ||
+    ip.startsWith("192.168.") ||
+    ip.startsWith("169.254.")
+  ) {
     return true;
   }
   if (/^172\.(1[6-9]|2\d|3[0-1])\./.test(ip)) return true;
@@ -51,7 +57,26 @@ export default class ConnectedClients {
     return this.bySocketId.size;
   }
 
-  add(socket: Socket, preferredId?: number): Client {
+  private activeNicknameSet(excludeSocketId?: string): Set<string> {
+    const names = new Set<string>();
+    this.bySocketId.forEach((c) => {
+      if (c.socket.id !== excludeSocketId && c.nickname) {
+        names.add(c.nickname.toLowerCase());
+      }
+    });
+    return names;
+  }
+
+  add(
+    socket: Socket,
+    options?: { preferredId?: number; nickname?: string }
+  ): Client {
+    const preferredId = options?.preferredId;
+    const customNick =
+      typeof options?.nickname === "string"
+        ? options.nickname.trim().slice(0, 32)
+        : "";
+
     const existing = this.bySocketId.get(socket.id);
     if (existing) {
       if (
@@ -65,8 +90,11 @@ export default class ConnectedClients {
         this.byId.delete(existing.id);
         this.usedIds.delete(existing.id);
         existing.id = preferredId;
-        this.byId.set(preferredId, existing);
-        this.usedIds.add(preferredId);
+        this.byId.set(existing.id, existing);
+        this.usedIds.add(existing.id);
+      }
+      if (customNick) {
+        existing.nickname = customNick;
       }
       return existing;
     }
@@ -82,7 +110,15 @@ export default class ConnectedClients {
 
     const id = validPreferred ?? shortId(this.usedIds);
     const networkKey = extractNetworkKey(socket);
-    const client: Client = { id, socket, networkKey };
+    const autoNickname = generateNickname(this.activeNicknameSet(socket.id));
+    const nickname = customNick || autoNickname;
+    const client: Client = {
+      id,
+      socket,
+      networkKey,
+      autoNickname,
+      nickname,
+    };
 
     this.usedIds.add(id);
     this.bySocketId.set(socket.id, client);
@@ -111,19 +147,32 @@ export default class ConnectedClients {
   updateMeta(
     socketId: string,
     meta: { nickname?: string; deviceLabel?: string }
-  ): Client | undefined {
+  ): { client: Client; changed: boolean } | undefined {
     const client = this.bySocketId.get(socketId);
     if (!client) return undefined;
 
+    let changed = false;
+
     if (typeof meta.nickname === "string") {
       const clean = meta.nickname.trim().slice(0, 32);
-      client.nickname = clean || undefined;
+      const nextNick = clean || client.autoNickname;
+      if (nextNick !== client.nickname) {
+        client.nickname = nextNick;
+        changed = true;
+      }
     }
     if (typeof meta.deviceLabel === "string") {
-      const clean = meta.deviceLabel.trim().slice(0, 48);
-      client.deviceLabel = clean || undefined;
+      const clean = meta.deviceLabel.trim().slice(0, 48) || undefined;
+      if (clean !== client.deviceLabel) {
+        client.deviceLabel = clean;
+        changed = true;
+      }
     }
-    return client;
+    return { client, changed };
+  }
+
+  getAll(): Client[] {
+    return Array.from(this.bySocketId.values());
   }
 
   getNearbyPeers(networkKey: string): Client[] {

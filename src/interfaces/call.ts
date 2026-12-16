@@ -2,18 +2,28 @@ type Signal = unknown;
 
 export interface ICallData {
   callerId: number;
-  reconnectFromId?: number;
+  callerNickname?: string;
+  fileCount?: number;
+  totalBytes?: number;
   signal: Signal;
 }
 
 export interface ICallInitData {
   peerId: number;
-  reconnectFromId?: number;
+  callerNickname?: string;
+  fileCount?: number;
+  totalBytes?: number;
   signal: Signal;
 }
 
 export interface IJoinPayload {
   preferredId?: number;
+  nickname?: string;
+}
+
+export interface IJoinCallback {
+  id: number;
+  nickname: string;
 }
 
 export interface INearbyAnnouncePayload {
@@ -23,6 +33,12 @@ export interface INearbyAnnouncePayload {
 
 export interface INearbyPeer {
   id: number;
-  nickname?: string;
+  nickname: string;
   deviceLabel?: string;
+  sameNetwork?: boolean;
+}
+
+export interface ICallAnsweredPayload {
+  responderId: number;
+  signal: Signal;
 }

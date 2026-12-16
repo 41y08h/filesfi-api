@@ -5,8 +5,10 @@ import cors from "cors";
 import createDebug from "debug";
 import { Server } from "socket.io";
 import {
+  ICallAnsweredPayload,
   ICallData,
   ICallInitData,
+  IJoinCallback,
   IJoinPayload,
   INearbyAnnouncePayload,
   INearbyPeer,
@@ -27,18 +29,19 @@ function resolveAllowedOrigins(): string[] | true {
   return list.length > 0 ? list : true;
 }
 
-function broadcastNearbyPeers(networkKey: string): void {
-  const peersInNetwork = connectedClients.getNearbyPeers(networkKey);
-  if (peersInNetwork.length === 0) return;
+function broadcastDiscoveredPeers(): void {
+  const allClients = connectedClients.getAll();
+  if (allClients.length === 0) return;
 
-  for (const recipient of peersInNetwork) {
+  for (const recipient of allClients) {
     const others: INearbyPeer[] = [];
-    for (const candidate of peersInNetwork) {
+    for (const candidate of allClients) {
       if (candidate.id === recipient.id) continue;
       others.push({
         id: candidate.id,
         nickname: candidate.nickname,
         deviceLabel: candidate.deviceLabel,
+        sameNetwork: candidate.networkKey === recipient.networkKey,
       });
     }
     recipient.socket.emit("nearby/peers", others);
@@ -62,7 +65,6 @@ async function main() {
   });
 
   const httpServer = http.createServer(app);
-  // Keep HTTP and WebSocket connections tolerant of 2-minute idle / background pauses
   httpServer.requestTimeout = TWO_MINUTES_MS;
   httpServer.keepAliveTimeout = TWO_MINUTES_MS;
   httpServer.headersTimeout = TWO_MINUTES_MS + 5_000;
@@ -93,16 +95,22 @@ async function main() {
         payload && typeof payload === "object"
           ? Number(payload.preferredId)
           : undefined;
-      const client = connectedClients.add(socket, preferredId);
-      socket.emit("join/callback", client.id);
-      broadcastNearbyPeers(client.networkKey);
+      const nickname =
+        payload && typeof payload === "object" ? payload.nickname : undefined;
+      const client = connectedClients.add(socket, { preferredId, nickname });
+      const callbackPayload: IJoinCallback = {
+        id: client.id,
+        nickname: client.autoNickname,
+      };
+      socket.emit("join/callback", callbackPayload);
+      broadcastDiscoveredPeers();
     });
 
     socket.on("nearby/announce", (payload?: INearbyAnnouncePayload) => {
       if (!payload || typeof payload !== "object") return;
-      const updated = connectedClients.updateMeta(socket.id, payload);
-      if (updated) {
-        broadcastNearbyPeers(updated.networkKey);
+      const result = connectedClients.updateMeta(socket.id, payload);
+      if (result?.changed) {
+        broadcastDiscoveredPeers();
       }
     });
 
@@ -119,25 +127,35 @@ async function main() {
         return socket.emit("exception/callPeer", { type: "deviceNotFound" });
       }
 
-      // Stop connection to self
       if (caller.id === targetId) {
-        return socket.emit("exception/callPeer", { type: "callingSelf" });
+        return socket.emit("exception/callPeer", {
+          type: "callingSelf",
+          peerId: targetId,
+        });
       }
 
       const callee = connectedClients.getById(targetId);
       if (!callee) {
-        return socket.emit("exception/callPeer", { type: "deviceNotFound" });
+        return socket.emit("exception/callPeer", {
+          type: "deviceNotFound",
+          peerId: targetId,
+        });
       }
-
-      const reconnectFromId =
-        typeof call.reconnectFromId === "number" &&
-        Number.isInteger(call.reconnectFromId)
-          ? call.reconnectFromId
-          : undefined;
 
       const callPayload: ICallData = {
         callerId: caller.id,
-        reconnectFromId,
+        callerNickname:
+          typeof call.callerNickname === "string"
+            ? call.callerNickname.trim().slice(0, 32) || caller.nickname
+            : caller.nickname,
+        fileCount:
+          typeof call.fileCount === "number" && Number.isFinite(call.fileCount)
+            ? call.fileCount
+            : undefined,
+        totalBytes:
+          typeof call.totalBytes === "number" && Number.isFinite(call.totalBytes)
+            ? call.totalBytes
+            : undefined,
         signal: call.signal,
       };
 
@@ -150,8 +168,12 @@ async function main() {
       (error?: { type?: string; payload?: { callerId?: number } }) => {
         if (!error || typeof error !== "object") return;
         if (error.type === "busy" && error.payload?.callerId !== undefined) {
+          const callee = connectedClients.getBySocketId(socket.id);
           const caller = connectedClients.getById(error.payload.callerId);
-          caller?.socket.emit("exception/callPeer", { type: "deviceBusy" });
+          caller?.socket.emit("exception/callPeer", {
+            type: "deviceBusy",
+            peerId: callee?.id,
+          });
         }
       }
     );
@@ -163,14 +185,18 @@ async function main() {
 
       if (!caller || !callee) return;
 
-      caller.socket.emit("callAnswered", call.signal);
+      const answered: ICallAnsweredPayload = {
+        responderId: callee.id,
+        signal: call.signal,
+      };
+      caller.socket.emit("callAnswered", answered);
       sigDebug(`c${callee.id}/${callee.socket.id} answered c${call.callerId}`);
     });
 
     socket.once("disconnect", () => {
       const removed = connectedClients.remove(socket.id);
       if (removed) {
-        broadcastNearbyPeers(removed.networkKey);
+        broadcastDiscoveredPeers();
       }
     });
   });
