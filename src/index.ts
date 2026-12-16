@@ -7,6 +7,7 @@ import { Server } from "socket.io";
 import {
   ICallData,
   ICallInitData,
+  IJoinPayload,
   INearbyAnnouncePayload,
   INearbyPeer,
 } from "./interfaces/call";
@@ -87,9 +88,12 @@ async function main() {
   io.on("connection", (socket) => {
     const sigDebug = createDebug("app:signaling");
 
-    socket.on("join", () => {
-      const client =
-        connectedClients.getBySocketId(socket.id) ?? connectedClients.add(socket);
+    socket.on("join", (payload?: IJoinPayload) => {
+      const preferredId =
+        payload && typeof payload === "object"
+          ? Number(payload.preferredId)
+          : undefined;
+      const client = connectedClients.add(socket, preferredId);
       socket.emit("join/callback", client.id);
       broadcastNearbyPeers(client.networkKey);
     });
@@ -125,8 +129,15 @@ async function main() {
         return socket.emit("exception/callPeer", { type: "deviceNotFound" });
       }
 
+      const reconnectFromId =
+        typeof call.reconnectFromId === "number" &&
+        Number.isInteger(call.reconnectFromId)
+          ? call.reconnectFromId
+          : undefined;
+
       const callPayload: ICallData = {
         callerId: caller.id,
+        reconnectFromId,
         signal: call.signal,
       };
 

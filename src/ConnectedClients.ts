@@ -51,11 +51,36 @@ export default class ConnectedClients {
     return this.bySocketId.size;
   }
 
-  add(socket: Socket): Client {
+  add(socket: Socket, preferredId?: number): Client {
     const existing = this.bySocketId.get(socket.id);
-    if (existing) return existing;
+    if (existing) {
+      if (
+        typeof preferredId === "number" &&
+        Number.isInteger(preferredId) &&
+        preferredId >= 100000 &&
+        preferredId <= 999999 &&
+        preferredId !== existing.id &&
+        !this.usedIds.has(preferredId)
+      ) {
+        this.byId.delete(existing.id);
+        this.usedIds.delete(existing.id);
+        existing.id = preferredId;
+        this.byId.set(preferredId, existing);
+        this.usedIds.add(preferredId);
+      }
+      return existing;
+    }
 
-    const id = shortId(this.usedIds);
+    const validPreferred =
+      typeof preferredId === "number" &&
+      Number.isInteger(preferredId) &&
+      preferredId >= 100000 &&
+      preferredId <= 999999 &&
+      !this.usedIds.has(preferredId)
+        ? preferredId
+        : undefined;
+
+    const id = validPreferred ?? shortId(this.usedIds);
     const networkKey = extractNetworkKey(socket);
     const client: Client = { id, socket, networkKey };
 
