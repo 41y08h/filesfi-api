@@ -1,7 +1,7 @@
 import "dotenv/config";
 import http from "http";
 import express from "express";
-import cors from "cors";
+import cors, { CorsOptions } from "cors";
 import createDebug from "debug";
 import { Server } from "socket.io";
 import {
@@ -19,14 +19,28 @@ const TWO_MINUTES_MS = 120_000;
 
 const connectedClients = new ConnectedClients();
 
-function resolveAllowedOrigins(): string[] | true {
-  const raw = (process.env.CLIENT_HOSTNAME || "").trim();
-  if (!raw || raw === "*") return true;
-  const list = raw
+function resolveCorsOrigin(): CorsOptions["origin"] {
+  // Optional opt-in allowlist via ALLOWED_ORIGINS (comma-separated URLs).
+  // Intentionally ignores legacy CLIENT_HOSTNAME and defaults to "*" so
+  // production deployments across domains/previews are never blocked by stale env vars.
+  const strictRaw = (process.env.ALLOWED_ORIGINS || "").trim();
+  if (!strictRaw || strictRaw === "*") return "*";
+
+  const list = strictRaw
     .split(",")
-    .map((entry) => entry.trim())
+    .map((entry) => entry.trim().replace(/\/+$/, ""))
     .filter(Boolean);
-  return list.length > 0 ? list : true;
+  if (list.length === 0) return "*";
+
+  const allowedSet = new Set(list);
+  return (origin, callback) => {
+    if (!origin) {
+      callback(null, true);
+      return;
+    }
+    const clean = origin.trim().replace(/\/+$/, "");
+    callback(null, allowedSet.has(clean));
+  };
 }
 
 function broadcastDiscoveredPeers(): void {
@@ -51,10 +65,14 @@ function broadcastDiscoveredPeers(): void {
 async function main() {
   const debug = createDebug("app");
   const PORT = Number(process.env.PORT) || 5000;
-  const allowedOrigin = resolveAllowedOrigins();
+  const corsOptions: CorsOptions = {
+    origin: resolveCorsOrigin(),
+    methods: ["GET", "POST", "OPTIONS"],
+    optionsSuccessStatus: 204,
+  };
 
   const app = express();
-  app.use(cors({ origin: allowedOrigin, credentials: true }));
+  app.use(cors(corsOptions));
 
   app.get("/health", (_req, res) => {
     res.status(200).json({
@@ -70,11 +88,7 @@ async function main() {
   httpServer.headersTimeout = TWO_MINUTES_MS + 5_000;
 
   const io = new Server(httpServer, {
-    cors: {
-      origin: allowedOrigin,
-      methods: ["GET", "POST"],
-      credentials: true,
-    },
+    cors: corsOptions,
     pingTimeout: TWO_MINUTES_MS,
     pingInterval: 25_000,
     connectTimeout: TWO_MINUTES_MS,
