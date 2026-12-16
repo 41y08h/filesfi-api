@@ -1,52 +1,129 @@
 import "dotenv/config";
+import http from "http";
+import express from "express";
+import cors from "cors";
 import createDebug from "debug";
 import { Server } from "socket.io";
-import { ICallInitData, ICallData } from "./interfaces/call";
+import {
+  ICallData,
+  ICallInitData,
+  INearbyAnnouncePayload,
+  INearbyPeer,
+} from "./interfaces/call";
 import ConnectedClients from "./ConnectedClients";
+
+const TWO_MINUTES_MS = 120_000;
 
 const connectedClients = new ConnectedClients();
 
+function resolveAllowedOrigins(): string[] | true {
+  const raw = (process.env.CLIENT_HOSTNAME || "").trim();
+  if (!raw || raw === "*") return true;
+  const list = raw
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : true;
+}
+
+function broadcastNearbyPeers(networkKey: string): void {
+  const peersInNetwork = connectedClients.getNearbyPeers(networkKey);
+  if (peersInNetwork.length === 0) return;
+
+  for (const recipient of peersInNetwork) {
+    const others: INearbyPeer[] = [];
+    for (const candidate of peersInNetwork) {
+      if (candidate.id === recipient.id) continue;
+      others.push({
+        id: candidate.id,
+        nickname: candidate.nickname,
+        deviceLabel: candidate.deviceLabel,
+      });
+    }
+    recipient.socket.emit("nearby/peers", others);
+  }
+}
+
 async function main() {
   const debug = createDebug("app");
+  const PORT = Number(process.env.PORT) || 5000;
+  const allowedOrigin = resolveAllowedOrigins();
 
-  const PORT = process.env.PORT || 5000;
+  const app = express();
+  app.use(cors({ origin: allowedOrigin, credentials: true }));
 
-  const io: Server = require("socket.io")(PORT, {
-    cors: true,
-    clientURL: process.env.CLIENT_HOSTNAME,
+  app.get("/health", (_req, res) => {
+    res.status(200).json({
+      ok: true,
+      clients: connectedClients.size,
+      uptime: Math.floor(process.uptime()),
+    });
+  });
+
+  const httpServer = http.createServer(app);
+  // Keep HTTP and WebSocket connections tolerant of 2-minute idle / background pauses
+  httpServer.requestTimeout = TWO_MINUTES_MS;
+  httpServer.keepAliveTimeout = TWO_MINUTES_MS;
+  httpServer.headersTimeout = TWO_MINUTES_MS + 5_000;
+
+  const io = new Server(httpServer, {
+    cors: {
+      origin: allowedOrigin,
+      methods: ["GET", "POST"],
+      credentials: true,
+    },
+    pingTimeout: TWO_MINUTES_MS,
+    pingInterval: 25_000,
+    connectTimeout: TWO_MINUTES_MS,
+    upgradeTimeout: 30_000,
     allowEIO3: true,
   });
 
-  io.use(async (socket, next) => {
-    const existingClient = connectedClients.getBySocketId(socket.id);
-    if (existingClient) return next();
-
+  io.use((socket, next) => {
     connectedClients.add(socket);
     next();
   });
 
   io.on("connection", (socket) => {
-    const debug = createDebug("app:signaling");
+    const sigDebug = createDebug("app:signaling");
 
     socket.on("join", () => {
-      const client = connectedClients.getBySocketId(socket.id);
-      if (client) socket.emit("join/callback", client.id);
+      const client =
+        connectedClients.getBySocketId(socket.id) ?? connectedClients.add(socket);
+      socket.emit("join/callback", client.id);
+      broadcastNearbyPeers(client.networkKey);
     });
 
-    socket.on("callPeer", async (call: ICallInitData) => {
-      const caller = connectedClients.getBySocketId(socket.id);
+    socket.on("nearby/announce", (payload?: INearbyAnnouncePayload) => {
+      if (!payload || typeof payload !== "object") return;
+      const updated = connectedClients.updateMeta(socket.id, payload);
+      if (updated) {
+        broadcastNearbyPeers(updated.networkKey);
+      }
+    });
 
+    socket.on("callPeer", (call?: ICallInitData) => {
+      const caller = connectedClients.getBySocketId(socket.id);
       if (!caller) return socket.disconnect();
 
-      // Stop connection to self
-      if (caller.id === call.peerId)
-        return socket.emit("exception/callPeer", { type: "callingSelf" });
+      if (!call || typeof call !== "object" || call.signal == null) {
+        return socket.emit("exception/callPeer", { type: "invalidRequest" });
+      }
 
-      const callee = connectedClients.getById(call.peerId);
-
-      // Device not found
-      if (!callee)
+      const targetId = Number(call.peerId);
+      if (!Number.isInteger(targetId)) {
         return socket.emit("exception/callPeer", { type: "deviceNotFound" });
+      }
+
+      // Stop connection to self
+      if (caller.id === targetId) {
+        return socket.emit("exception/callPeer", { type: "callingSelf" });
+      }
+
+      const callee = connectedClients.getById(targetId);
+      if (!callee) {
+        return socket.emit("exception/callPeer", { type: "deviceNotFound" });
+      }
 
       const callPayload: ICallData = {
         callerId: caller.id,
@@ -54,36 +131,55 @@ async function main() {
       };
 
       callee.socket.emit("peerIsCalling", callPayload);
-
-      debug(`c${caller.id}/${caller.socket.id} called c${call.peerId}`);
+      sigDebug(`c${caller.id}/${caller.socket.id} called c${targetId}`);
     });
 
-    socket.on("exception/peerIsCalling", (error) => {
-      if (error.type === "busy") {
-        const { callerId } = error.payload;
-        const caller = connectedClients.getById(callerId);
-
-        caller?.socket.emit("exception/callPeer", { type: "deviceBusy" });
+    socket.on(
+      "exception/peerIsCalling",
+      (error?: { type?: string; payload?: { callerId?: number } }) => {
+        if (!error || typeof error !== "object") return;
+        if (error.type === "busy" && error.payload?.callerId !== undefined) {
+          const caller = connectedClients.getById(error.payload.callerId);
+          caller?.socket.emit("exception/callPeer", { type: "deviceBusy" });
+        }
       }
-    });
+    );
 
-    socket.on("answerCall", async (call: ICallData) => {
+    socket.on("answerCall", (call?: ICallData) => {
+      if (!call || typeof call !== "object" || call.signal == null) return;
       const callee = connectedClients.getBySocketId(socket.id);
       const caller = connectedClients.getById(call.callerId);
 
       if (!caller || !callee) return;
 
       caller.socket.emit("callAnswered", call.signal);
-
-      debug(`c${callee?.id}/${callee?.socket.id} answered c${call.callerId}`);
+      sigDebug(`c${callee.id}/${callee.socket.id} answered c${call.callerId}`);
     });
 
     socket.once("disconnect", () => {
-      connectedClients.remove(socket.id);
+      const removed = connectedClients.remove(socket.id);
+      if (removed) {
+        broadcastNearbyPeers(removed.networkKey);
+      }
     });
   });
 
+  await new Promise<void>((resolve) => {
+    httpServer.listen(PORT, () => resolve());
+  });
+
   debug(`Service started on PORT ${PORT}`);
+
+  const shutdown = () => {
+    io.close(() => {
+      httpServer.close(() => {
+        process.exit(0);
+      });
+    });
+  };
+
+  process.once("SIGINT", shutdown);
+  process.once("SIGTERM", shutdown);
 }
 
-main();
+void main();
