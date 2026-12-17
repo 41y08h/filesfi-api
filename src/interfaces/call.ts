@@ -42,3 +42,10 @@ export interface ICallAnsweredPayload {
   responderId: number;
   signal: Signal;
 }
+
+export interface IChatRelayPayload {
+  peerIds: number[];
+  id?: string;
+  text: string;
+  timestamp?: number;
+}

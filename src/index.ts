@@ -8,6 +8,7 @@ import {
   ICallAnsweredPayload,
   ICallData,
   ICallInitData,
+  IChatRelayPayload,
   IJoinCallback,
   IJoinPayload,
   INearbyAnnouncePayload,
@@ -206,6 +207,65 @@ async function main() {
       caller.socket.emit("callAnswered", answered);
       sigDebug(`c${callee.id}/${callee.socket.id} answered c${call.callerId}`);
     });
+
+    socket.on(
+      "chat/relay",
+      (
+        payload?: IChatRelayPayload,
+        ack?: (res: { ok: boolean; deliveredCount?: number }) => void
+      ) => {
+        const sender = connectedClients.getBySocketId(socket.id);
+        if (!sender || !payload || typeof payload !== "object") {
+          ack?.({ ok: false });
+          return;
+        }
+
+        const rawText = typeof payload.text === "string" ? payload.text : "";
+        const cleanText = rawText.trim().slice(0, 10_000);
+        if (!cleanText || !Array.isArray(payload.peerIds)) {
+          ack?.({ ok: false });
+          return;
+        }
+
+        const msgId =
+          typeof payload.id === "string" && payload.id.trim()
+            ? payload.id.trim().slice(0, 64)
+            : `${sender.id}-${Date.now()}`;
+        const timestamp =
+          typeof payload.timestamp === "number" &&
+          Number.isFinite(payload.timestamp)
+            ? payload.timestamp
+            : Date.now();
+
+        let deliveredCount = 0;
+        const uniqueTargets = new Set<number>();
+        for (const rawPid of payload.peerIds) {
+          const targetId = Number(rawPid);
+          if (
+            !Number.isInteger(targetId) ||
+            targetId === sender.id ||
+            uniqueTargets.has(targetId)
+          ) {
+            continue;
+          }
+          uniqueTargets.add(targetId);
+
+          const recipient = connectedClients.getById(targetId);
+          if (!recipient) continue;
+
+          recipient.socket.emit("chat/relay", {
+            id: msgId,
+            fromId: sender.id,
+            fromNickname: sender.nickname,
+            text: cleanText,
+            timestamp,
+          });
+          deliveredCount += 1;
+        }
+
+        ack?.({ ok: true, deliveredCount });
+      }
+    );
 
     socket.once("disconnect", () => {
       const removed = connectedClients.remove(socket.id);
